@@ -757,3 +757,188 @@ fn fnv(d: &[u8]) -> u128 {
     }
     h
 }
+
+/// A data track that starts at disc address `base` (a CD-R's second session, a GD-ROM's high-density area), its
+/// ISO 9660 sectors given as disc addresses, as Mode 1 or Mode 2 Form 1 raw sectors.
+fn late_data(base: u64, mode1: bool) -> Vec<u8> {
+    let mut t = Vec::new();
+    for k in 0..DATA {
+        let lba = base + k;
+        let mut d = vec![0u8; 2048];
+        match k {
+            16 => {
+                d[0] = 1;
+                d[1..6].copy_from_slice(b"CD001");
+                let root = &mut d[156..190];
+                root[0] = 34;
+                root[2..6].copy_from_slice(&(base as u32 + 18).to_le_bytes());
+                root[10..14].copy_from_slice(&2048u32.to_le_bytes());
+                root[25] = 2;
+                root[32] = 1;
+            }
+            18 => {
+                let b = base as u32;
+                let mut o = 0;
+                for (name, at, size, flags) in [
+                    (&b"\0"[..], b + 18, 2048u32, 2u8),
+                    (b"\x01", b + 18, 2048, 2),
+                    (b"1ST_READ.BIN;1", b + 20, FILE.len() as u32, 0),
+                ] {
+                    let len = (33 + name.len()).next_multiple_of(2);
+                    d[o] = len as u8;
+                    d[o + 2..o + 6].copy_from_slice(&at.to_le_bytes());
+                    d[o + 10..o + 14].copy_from_slice(&size.to_le_bytes());
+                    d[o + 25] = flags;
+                    d[o + 32] = name.len() as u8;
+                    d[o + 33..o + 33 + name.len()].copy_from_slice(name);
+                    o += len;
+                }
+            }
+            20 => d[..FILE.len()].copy_from_slice(FILE),
+            _ => d.iter_mut().enumerate().for_each(|(i, b)| *b = (i as u64 * 5 + k * 17) as u8),
+        }
+        let mut s = [0u8; RAW];
+        if mode1 {
+            sector::header(&mut s, lba, 1);
+            s[16..16 + 2048].copy_from_slice(&d);
+            sector::edc_ecc(&mut s, Form::Mode1);
+        } else {
+            sector::from_data(&mut s, lba, &d);
+        }
+        t.extend_from_slice(&s);
+    }
+    t
+}
+
+fn check_late(d: &Disc, base: u64) {
+    let data = d.data().unwrap();
+    assert_eq!(data.lba, base, "{}", d.summary());
+    let mut iso = Iso::open(data).unwrap();
+    assert_eq!(iso.base(), base);
+    let (lba, size) = iso.find("1ST_READ.BIN").unwrap();
+    assert_eq!(lba as u64, base + 20);
+    assert_eq!(iso.read_file(lba, size).unwrap(), FILE);
+    assert!(iso.sector(base - 1).is_err());
+}
+
+#[test]
+fn gdi() {
+    let want = disc();
+    let hd = late_data(GD_HIGH_DENSITY, true);
+    let mut f = MemFolder::default();
+    f.put("track01.bin", want[0].clone());
+    f.put("track02.raw", want[1].clone());
+    f.put("track03.bin", hd.clone());
+    let audio_lba = DATA + PREGAP;
+    let gdi =
+        format!("3\n1 0 4 2352 track01.bin 0\n2 {audio_lba} 0 2352 \"track02.raw\" 0\n3 45000 4 2352 track03.bin 0\n");
+    f.put("Game.gdi", gdi.into_bytes());
+    assert_eq!(main_image(&f).as_deref(), Some("Game.gdi"));
+    let d = Disc::open(&f, "Game.gdi").unwrap();
+    assert_eq!((d.format, d.tracks.len()), ("gdi", 3));
+    assert!(d.track(2).unwrap().audio);
+    assert!(read_all(d.track(3).unwrap()) == hd);
+    check_late(&d, GD_HIGH_DENSITY);
+    // the single-density data track keeps its own files, from LBA 0
+    let mut low = Iso::open(d.track(1).unwrap()).unwrap();
+    let (lba, size) = low.find("A.TXT").unwrap();
+    assert_eq!(low.read_file(lba, size).unwrap(), FILE);
+}
+
+/// A DiscJuggler 3.5 image of the tracks: (mode 0/1/2, sector size code, INDEX 01 address, the track's stored
+/// sectors with their pregap first), one session each.
+fn cdi_for(tracks: &[(u32, u32, u64, u64, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for t in tracks {
+        out.extend_from_slice(t.4);
+    }
+    let at = out.len();
+    let mut d = Vec::new();
+    let u16 = |d: &mut Vec<u8>, v: u16| d.extend_from_slice(&v.to_le_bytes());
+    let u32 = |d: &mut Vec<u8>, v: u32| d.extend_from_slice(&v.to_le_bytes());
+    let name = b"C:\\disc.cdi";
+    u16(&mut d, tracks.len() as u16);
+    for &(mode, size_code, start, pregap, bytes) in tracks {
+        let stride = [2048u64, 2336, 2352, 0, 2448][size_code as usize];
+        let total = bytes.len() as u64 / stride;
+        u16(&mut d, 1);
+        u32(&mut d, 0);
+        for _ in 0..2 {
+            d.extend_from_slice(&[0, 0, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+        }
+        d.extend_from_slice(&[0; 4]);
+        d.push(name.len() as u8);
+        d.extend_from_slice(name);
+        d.extend_from_slice(&[0; 11 + 4 + 4]);
+        u32(&mut d, 0);
+        d.extend_from_slice(&[0; 2]);
+        u32(&mut d, pregap as u32);
+        u32(&mut d, (total - pregap) as u32);
+        d.extend_from_slice(&[0; 6]);
+        u32(&mut d, mode);
+        d.extend_from_slice(&[0; 12]);
+        u32(&mut d, start as u32);
+        u32(&mut d, total as u32);
+        d.extend_from_slice(&[0; 16]);
+        u32(&mut d, size_code);
+        d.extend_from_slice(&[0; 29 + 5]);
+        u32(&mut d, 0xFFFF_FFFF);
+        d.extend_from_slice(&[0; 78]);
+        // the session's end
+        d.extend_from_slice(&[0; 13]);
+    }
+    let end = out.len() + d.len() + 8;
+    out.extend_from_slice(&d);
+    out.extend_from_slice(&0x8000_0006u32.to_le_bytes());
+    out.extend_from_slice(&((end - at) as u32).to_le_bytes());
+    out
+}
+
+#[test]
+fn cdi() {
+    // a self-boot CD-R: an audio track (with its pregap), then a Mode 2 data track in a second session, its pregap
+    // kept and its sectors 2336 bytes
+    let base = 11_702;
+    let audio = disc()[1].clone();
+    let raw = late_data(base, false);
+    let mut m2: Vec<u8> = vec![0; (PREGAP * 2336) as usize];
+    m2.extend(raw.chunks_exact(RAW).flat_map(|s| s[16..].to_vec()));
+    let cdi = cdi_for(&[(0, 2, 0, PREGAP, &audio), (2, 1, base, PREGAP, &m2)]);
+    let mut f = MemFolder::default();
+    f.put("game.cdi", cdi);
+    assert_eq!(main_image(&f).as_deref(), Some("game.cdi"));
+    let d = Disc::open(&f, "game.cdi").unwrap();
+    assert_eq!((d.format, d.tracks.len()), ("cdi", 2));
+    let a = d.track(1).unwrap();
+    assert!(a.audio && read_all(a) == audio);
+    assert!(read_all(d.track(2).unwrap()) == raw);
+    check_late(&d, base);
+}
+
+#[test]
+fn cdi_descriptor_errors() {
+    let mut f = MemFolder::default();
+    f.put("bad.cdi", vec![0; 64]);
+    assert!(Disc::open(&f, "bad.cdi").is_err());
+    let audio = disc()[1].clone();
+    let mut cut = cdi_for(&[(0, 2, 0, PREGAP, &audio)]);
+    // the descriptor's track mark broken
+    let at = audio.len() + 2 + 2 + 4;
+    cut[at + 2] = 9;
+    f.put("cut.cdi", cut);
+    assert!(Disc::open(&f, "cut.cdi").is_err());
+}
+
+/// Your own Dreamcast image, its tracks and files listed: `OK_DC_DISC=/path/game.cdi` (or `.gdi`).
+#[test]
+#[ignore]
+fn real_dreamcast_disc() {
+    let Ok(path) = std::env::var("OK_DC_DISC") else { return };
+    let d = Disc::open_path(std::path::Path::new(&path)).unwrap();
+    println!("{}", d.summary());
+    let mut iso = Iso::open(d.data().unwrap()).unwrap();
+    let (lba, size) = iso.find("IP.BIN").or_else(|| iso.find("1ST_READ.BIN")).unwrap();
+    let head = iso.read_file(lba, size.min(16)).unwrap();
+    println!("{}", String::from_utf8_lossy(&head));
+    assert!(iso.files.iter().any(|f| f.0 == "1ST_READ.BIN"));
+}
