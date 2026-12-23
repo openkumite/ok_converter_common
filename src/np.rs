@@ -138,7 +138,130 @@ pub fn fma(a: f64, b: f64, c: f64) -> f64 {
         // SAFETY: the CPU has FMA (checked just above)
         return unsafe { hw(a, b, c) };
     }
+    #[cfg(target_arch = "wasm32")]
+    return fma_of_sums(a, b, c);
+    #[cfg(not(target_arch = "wasm32"))]
     libm::fma(a, b, c)
+}
+
+/// `f64::mul_add` of every crate in the program (the FLAC encoder's), in place of the slow one Rust brings.
+#[cfg(target_arch = "wasm32")]
+#[allow(unsafe_code)]
+// SAFETY: the C library's function of this name, which gives the same bits
+#[unsafe(export_name = "fma")]
+extern "C" fn fma_symbol(a: f64, b: f64, c: f64) -> f64 {
+    fma_of_sums(a, b, c)
+}
+
+/// The largest factor (and one over it the smallest) with which no step of [`fma_of`] overflows or loses bits near zero.
+const FACTOR: f64 = 1e100;
+
+/// A factor and its two halves: products of halves are exact.
+#[derive(Clone, Copy)]
+struct Factor {
+    whole: f64,
+    high: f64,
+    low: f64,
+}
+
+impl Factor {
+    #[inline]
+    fn new(whole: f64) -> Self {
+        let t = whole * 134_217_729.0;
+        let high = t - (t - whole);
+        Self { whole, high, low: whole - high }
+    }
+}
+
+/// libm's fma, bit for bit, of plain sums and products: WebAssembly has no such instruction and libm's is slow there
+/// (it was most of a conversion's time). Boldo and Melquiond, "Emulation of FMA and correctly rounded sums: proved
+/// algorithms using rounding to odd" (2008). The factors are 0 or within [`FACTOR`]; `c` is 0, a sum of such products,
+/// or within its square.
+#[inline]
+fn fma_of(a: Factor, b: Factor, c: f64) -> f64 {
+    // a + b = the two results, exactly
+    #[inline]
+    fn sum(a: f64, b: f64) -> (f64, f64) {
+        let s = a + b;
+        let t = s - a;
+        (s, (a - (s - t)) + (b - t))
+    }
+    let product = a.whole * b.whole;
+    let rest = a.low * b.low - (((product - a.high * b.high) - a.low * b.high) - a.high * b.low);
+    let (th, tl) = sum(c, rest);
+    let (vh, vl) = sum(product, th);
+    // the small part rounded to odd: the last sum then rounds as the whole would (no branch: it goes either way)
+    let (z, lost) = sum(tl, vl);
+    let even = u64::from(lost != 0.0) & !z.to_bits() & 1;
+    let away = if (lost > 0.0) == (z > 0.0) { 1 } else { u64::MAX };
+    vh + f64::from_bits(z.to_bits().wrapping_add(even.wrapping_mul(away)))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+fn fma_of_sums(a: f64, b: f64, c: f64) -> f64 {
+    if is_factor(a) & is_factor(b) {
+        // (halves alone, such as sound samples, or a 0: the product is exact, so the sum's is the only rounding)
+        if (a.to_bits() | b.to_bits()) & 0x7ff_ffff == 0 || a == 0.0 || b == 0.0 || c == 0.0 {
+            return a * b + c;
+        }
+        if c.abs() >= 1.0 / (FACTOR * FACTOR) && c.abs() <= FACTOR * FACTOR {
+            return fma_of(Factor::new(a), Factor::new(b), c);
+        }
+    }
+    libm::fma(a, b, c)
+}
+
+/// Whether [`fma_of`] takes it as a factor. (a comparison of bits: one for both ends, NaN and infinity out)
+#[inline]
+fn is_factor(x: f64) -> bool {
+    const LEAST: u64 = (1.0 / FACTOR).to_bits();
+    (x.abs().to_bits().wrapping_sub(LEAST) <= FACTOR.to_bits() - LEAST) | (x == 0.0)
+}
+
+/// `a @ b` of 3 x 3 matrices, as [`gemm`]'s, without its memory: a pose takes one for every bone.
+pub fn mm3(a: &M3, b: &M3) -> M3 {
+    if cfg!(any(target_arch = "wasm32", test)) && a.iter().chain(b).flatten().fold(true, |all, &x| all & is_factor(x)) {
+        let (a, b) = (a.map(|r| r.map(Factor::new)), b.map(|r| r.map(Factor::new)));
+        let mut c = [[0.0; 3]; 3];
+        for (b, l) in b.iter().zip(0..) {
+            for (c, a) in c.iter_mut().zip(&a) {
+                c.iter_mut().zip(b).for_each(|(c, b)| *c = fma_of(a[l], *b, *c));
+            }
+        }
+        return c;
+    }
+    a.map(|a| [0, 1, 2].map(|j| (0..3).fold(0.0, |s, l| fma(a[l], b[l][j], s))))
+}
+
+/// Matrix product `op(a) @ op(b)`, every sum by [`fma`] from its first product on: op(a) is m x k, op(b) k x n, both
+/// packed row by row as stored; `ta`, `tb`: before their transpose. Zeros when they are too short.
+pub fn gemm(a: &[f64], ta: bool, b: &[f64], tb: bool, m: usize, n: usize, k: usize) -> Vec<f64> {
+    let mut c = vec![0.0; m * n];
+    let (Some(a), Some(b)) = (a.get(..m * k), b.get(..k * n)) else { return c };
+    if c.is_empty() || k == 0 {
+        return c;
+    }
+    let row = |i: usize, l: usize| if ta { l * m + i } else { i * k + l };
+    let column = |l: usize, j: usize| if tb { j * k + l } else { l * n + j };
+    if cfg!(any(target_arch = "wasm32", test)) && a.iter().chain(b).all(|&x| is_factor(x)) {
+        // (a few long sums go side by side: none waits for another)
+        let (mut x, mut y) = (vec![Factor::new(0.0); m], vec![Factor::new(0.0); n]);
+        for l in 0..k {
+            x.iter_mut().enumerate().for_each(|(i, x)| *x = Factor::new(a[row(i, l)]));
+            y.iter_mut().enumerate().for_each(|(j, y)| *y = Factor::new(b[column(l, j)]));
+            for (c, x) in c.chunks_exact_mut(n).zip(&x) {
+                c.iter_mut().zip(&y).for_each(|(c, y)| *c = fma_of(*x, *y, *c));
+            }
+        }
+        return c;
+    }
+    for (i, c) in c.chunks_exact_mut(n).enumerate() {
+        for (j, c) in c.iter_mut().enumerate() {
+            *c = (0..k).fold(0.0, |s, l| fma(a[row(i, l)], b[column(l, j)], s));
+        }
+    }
+    c
 }
 
 #[cfg(test)]
@@ -221,6 +344,111 @@ mod tests {
         let r = [[0.0, -1.0, 0.0, 0.25], [1.0, 0.0, 0.0, -1.5], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
         let x = inv4(&r);
         assert_eq!(x, Some([[0.0, 1.0, 0.0, 1.5], [-1.0, 0.0, 0.0, 0.25], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]));
+    }
+
+    #[test]
+    fn gemm_sums_by_libms_fma() {
+        let mut seed = 7u64;
+        let mut number = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            if seed >> 60 == 0 {
+                0.0
+            } else {
+                ((seed >> 11) as f64 / (1u64 << 52) as f64 - 1.0) * [1e-3, 1.0, 4096.0][(seed % 3) as usize]
+            }
+        };
+        for (m, n, k) in [(3, 3, 3), (3, 3, 50), (50, 3, 3), (1, 1, 1), (2, 5, 7)] {
+            for t in 0..4 {
+                let (ta, tb) = (t & 1 == 1, t & 2 == 2);
+                for big in [0.0, 1e150] {
+                    let (mut a, b): (Vec<f64>, Vec<f64>) =
+                        ((0..m * k).map(|_| number()).collect(), (0..k * n).map(|_| number()).collect());
+                    // (a number too large for the quick way)
+                    a[0] += big;
+                    let want: Vec<f64> = (0..m * n)
+                        .map(|c| {
+                            (0..k).fold(0.0, |s, l| {
+                                let (i, j) = (c / n, c % n);
+                                libm::fma(
+                                    if ta { a[l * m + i] } else { a[i * k + l] },
+                                    if tb { b[j * k + l] } else { b[l * n + j] },
+                                    s,
+                                )
+                            })
+                        })
+                        .collect();
+                    assert_eq!(super::gemm(&a, ta, &b, tb, m, n, k), want, "{m} {n} {k} {ta} {tb} {big}");
+                }
+            }
+        }
+        assert_eq!(super::gemm(&[1.0], false, &[], false, 1, 1, 1), [0.0]);
+        for x in [1.0, 1e-101, 1e101, f64::NAN, f64::INFINITY] {
+            for _ in 0..1000 {
+                let mut a: super::M3 = std::array::from_fn(|_| std::array::from_fn(|_| number()));
+                let b: super::M3 = std::array::from_fn(|_| std::array::from_fn(|_| number()));
+                a[1][2] *= x;
+                let want = a.map(|a| [0, 1, 2].map(|j| (0..3).fold(0.0, |s, l| libm::fma(a[l], b[l][j], s))));
+                let bits = |m: super::M3| m.map(|r| r.map(|x| if x.is_nan() { 0 } else { x.to_bits() }));
+                assert_eq!(bits(super::mm3(&a, &b)), bits(want), "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fma_of_sums_is_libms() {
+        let same = |a: f64, b: f64, c: f64| {
+            let (got, want) = (super::fma_of_sums(a, b, c), libm::fma(a, b, c));
+            assert!(
+                got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(),
+                "{a:e} * {b:e} + {c:e}: {got:e}, not {want:e}"
+            );
+        };
+        let edges = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            1.0 + f64::EPSILON,
+            1e100,
+            1e-100,
+            1e200,
+            1e-200,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            5e-324,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for a in edges {
+            for b in edges {
+                for c in edges {
+                    same(a, b, c);
+                    same(-a, b, c);
+                }
+            }
+        }
+        let mut seed = 1u64;
+        let mut bits = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // any mantissa, sign and an exponent of so many around 1
+        let mut number =
+            |spread: u64| f64::from_bits(bits() & !(0x7ff << 52) | (1023 - spread / 2 + bits() % spread) << 52);
+        for spread in [1, 4, 60, 120, 640] {
+            for _ in 0..400_000 {
+                let (a, b, c) = (number(spread), number(spread), number(spread));
+                same(a, b, c);
+                // what is left when the sum cancels, and ties: few bits
+                same(a, b, -(a * b));
+                same(a, b, -(a * b) * (1.0 + f64::EPSILON));
+                let few = |x: f64| f64::from_bits(x.to_bits() & !0x7ff_ffff);
+                same(few(a), few(b), c);
+                same(few(a), few(b), few(c) * 9007199254740992.0);
+            }
+        }
     }
 
     /// The CPU's FMA (where fma uses it) gives libm's bits; a case a double rounding gets wrong.
