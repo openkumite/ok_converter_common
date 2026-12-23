@@ -124,14 +124,24 @@ pub fn avi(frames: &[Vec<u8>], width: u32, height: u32, fps: u32) -> Vec<u8> {
     ]);
     let strl = list(b"strl", &[chunk(b"strh", &strh), chunk(b"strf", &strf)].concat());
     let hdrl = list(b"hdrl", &[chunk(b"avih", &avih), strl].concat());
-    let (mut movi, mut idx1) = (Vec::new(), Vec::new());
+    // (into one buffer of its size: a long movie takes hundreds of MB)
+    let padded = |f: &Vec<u8>| 8 + f.len() + (f.len() & 1);
+    let movi = 4 + frames.iter().map(padded).sum::<usize>();
+    let body = 4 + hdrl.len() + 8 + movi + 8 + 16 * frames.len();
+    let mut out = Vec::with_capacity(8 + body);
+    out.extend([&b"RIFF"[..], &le(&[body as u32]), b"AVI ", &hdrl, b"LIST", &le(&[movi as u32]), b"movi"].concat());
+    let mut idx1 = Vec::with_capacity(16 * frames.len());
+    // idx1 offsets count from the 'movi' list's type
+    let mut at = 4;
     for f in frames {
-        // idx1 offsets count from the 'movi' list's type
-        idx1.extend([&b"00dc"[..], &le(&[0x10, movi.len() as u32 + 4, f.len() as u32])].concat());
-        movi.extend(chunk(b"00dc", f));
+        idx1.extend([&b"00dc"[..], &le(&[0x10, at as u32, f.len() as u32])].concat());
+        at += padded(f);
+        out.extend([&b"00dc"[..], &le(&[f.len() as u32])].concat());
+        out.extend(f);
+        out.resize(out.len() + (f.len() & 1), 0);
     }
-    let body = [&b"AVI "[..], &hdrl, &list(b"movi", &movi), &chunk(b"idx1", &idx1)].concat();
-    chunk(b"RIFF", &body)
+    out.extend(chunk(b"idx1", &idx1));
+    out
 }
 
 /// A movie's pictures (the STR video sectors among `sectors`) as a Motion-JPEG AVI at `fps`, JPEG `quality` 1-100.
@@ -148,6 +158,8 @@ pub fn str_to_avi(sectors: &[Vec<u8>], fps: u32, quality: u8) -> Result<Vec<u8>>
             f.height,
             image::ExtendedColorType::Rgb8,
         )?;
+        // (thousands of them: no room to grow is kept)
+        j.shrink_to_fit();
         jpegs.push(j);
         Ok(())
     })?;
