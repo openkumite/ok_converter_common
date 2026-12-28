@@ -26,6 +26,11 @@ pub trait DiscFile: Send + Sync {
     fn whole_sectors(&self) -> bool {
         true
     }
+    /// The disc address (LBA) of its first sector: 0 but for a track that starts later on the disc, such as a
+    /// CD-R's second session or a GD-ROM's high-density area. ISO 9660 gives its files' sectors as disc addresses.
+    fn first_lba(&self) -> u64 {
+        0
+    }
 }
 
 /// One entry of a folder listing.

@@ -21,7 +21,7 @@ fn msf(s: &str) -> Result<u64> {
 }
 
 /// A cue line's words: `FILE "a b.bin" BINARY` is FILE, a b.bin, BINARY.
-fn words(line: &str) -> Vec<String> {
+pub(super) fn words(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = line.trim();
     while !rest.is_empty() {

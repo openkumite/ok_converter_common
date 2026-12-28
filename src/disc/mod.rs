@@ -6,6 +6,7 @@
 //!   a PlayStation disc keeps in Mode 2 Form 2 sectors (XA audio, movies) and CD audio tracks are not in it
 //!   (`DiscFile::whole_sectors` is false);
 //! - `.chd` (MAME's compressed hunks of data, CD-ROM);
+//! - Dreamcast images: a GD-ROM's `.gdi` with its track files, DiscJuggler's `.cdi` (a self-boot CD-R);
 //! - CloneCD `.ccd` with its `.img`, Alcohol `.mds` with its `.mdf`;
 //! - `.ecm` (a `.bin` with its error codes taken out: `.bin.ecm`, alone or named by a `.cue`);
 //! - `.pbp`: a PSP EBOOT of a PlayStation disc as popstation makes them (not an encrypted one bought from a store).
@@ -18,8 +19,10 @@
 //! files beside it: the `.bin` a `.cue` names, the `.cue` beside a `.bin`).
 
 mod archive;
+mod cdi;
 mod chd;
 mod ecm;
+mod gdi;
 mod iso9660;
 mod pbp;
 pub mod sector;
@@ -39,7 +42,8 @@ use std::sync::Arc;
 
 /// The extensions of the images [`Disc::open`] reads (and of the files they name), for pickers.
 /// (Archives that hold them: [`ARCHIVES`].)
-pub const EXTENSIONS: [&str; 12] = ["cue", "bin", "iso", "chd", "ccd", "img", "sub", "mds", "mdf", "ecm", "pbp", "wav"];
+pub const EXTENSIONS: [&str; 15] =
+    ["cue", "bin", "iso", "chd", "ccd", "img", "sub", "mds", "mdf", "ecm", "pbp", "wav", "gdi", "cdi", "raw"];
 
 /// The files beside the image: a folder, or the files the player picked.
 pub trait Folder: Send + Sync {
@@ -100,14 +104,14 @@ fn find(folder: &dyn Folder, name: &str) -> Result<Option<Arc<dyn DiscFile>>> {
     }
 }
 
-/// The image to open among several files (a folder, the files the player picked): a sheet (`.cue`, `.ccd`, `.mds`),
-/// else a `.chd` or `.pbp`, else the image named Track 1, else the largest; else an archive (the largest).
+/// The image to open among several files (a folder, the files the player picked): a sheet (`.cue`, `.ccd`, `.mds`,
+/// `.gdi`), else a `.chd`, `.cdi` or `.pbp`, else the image named Track 1, else the largest; else an archive (the largest).
 pub fn main_image(folder: &dyn Folder) -> Option<String> {
     let files = folder.files();
     let of = |exts: &[&str]| {
         files.iter().filter(|(n, _)| exts.contains(&ext(n).as_str())).map(|(n, s)| (n.clone(), *s)).collect::<Vec<_>>()
     };
-    for exts in [&["cue"][..], &["ccd"], &["mds"], &["chd"], &["pbp"]] {
+    for exts in [&["cue"][..], &["gdi"], &["ccd"], &["mds"], &["chd"], &["cdi"], &["pbp"]] {
         if let Some((n, _)) = of(exts).into_iter().next() {
             return Some(n);
         }
@@ -117,6 +121,9 @@ pub fn main_image(folder: &dyn Folder) -> Option<String> {
     let image = track1.or_else(|| images.iter().max_by_key(|(_, s)| *s)).map(|(n, _)| n.clone());
     image.or_else(|| of(&ARCHIVES).into_iter().max_by_key(|(_, s)| *s).map(|(n, _)| n))
 }
+
+/// Where a GD-ROM's high-density area starts.
+pub const GD_HIGH_DENSITY: u64 = 45_000;
 
 /// What a sector of the image keeps of the raw sector.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -206,13 +213,17 @@ impl DiscFile for Track {
     fn whole_sectors(&self) -> bool {
         self.region.stored != Stored::Data
     }
+
+    fn first_lba(&self) -> u64 {
+        self.lba
+    }
 }
 
 /// A disc image, opened.
 pub struct Disc {
     /// The image's name (the file the player chose).
     pub image: String,
-    /// Its format: `cue`, `bin`, `iso`, `chd`, `ccd`, `mds`, `ecm`, `pbp`.
+    /// Its format: `cue`, `bin`, `iso`, `chd`, `ccd`, `mds`, `ecm`, `pbp`, `gdi`, `cdi`.
     pub format: &'static str,
     /// Its tracks, by number; those the image does not keep are not here.
     pub tracks: Vec<Track>,
@@ -276,9 +287,15 @@ impl Disc {
         self.tracks.iter().find(|t| t.number == number)
     }
 
-    /// The data track (the first).
+    /// The data track with the disc's files: a GD-ROM's first in its high-density area (from LBA 45000), else the
+    /// first. (A self-boot CD-R's data track is its first; ISO 9660 there counts from the disc's start, as
+    /// [`Iso`] does through [`DiscFile::first_lba`].)
     pub fn data(&self) -> Result<&Track> {
-        self.tracks.iter().find(|t| !t.audio).with_context(|| format!("{} has no data track", self.image))
+        let data = || self.tracks.iter().filter(|t| !t.audio);
+        data()
+            .find(|t| t.lba >= GD_HIGH_DENSITY)
+            .or_else(|| data().next())
+            .with_context(|| format!("{} has no data track", self.image))
     }
 
     /// Audio track `number`, when the image keeps it.
@@ -340,6 +357,10 @@ fn open_file(folder: &dyn Folder, file: Arc<dyn DiscFile>, name: &str) -> Result
         return disc("mds", sheet::mds(folder, file.as_ref(), &image)?);
     }
     match ext(&image).as_str() {
+        "gdi" => {
+            return disc("gdi", gdi::tracks(folder, &String::from_utf8_lossy(&head(file.as_ref(), 1 << 16)?), &image)?);
+        }
+        "cdi" => return disc("cdi", cdi::tracks(file, &image)?),
         "cue" => {
             return disc("cue", sheet::cue(folder, &String::from_utf8_lossy(&head(file.as_ref(), 1 << 20)?), &image)?);
         }
